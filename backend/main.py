@@ -1,78 +1,236 @@
-from fastapi import FastAPI, UploadFile, File
+
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+
 from tensorflow.keras.models import load_model
-from tensorflow.keras.preprocessing import image
+from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
+
+from PIL import Image, UnidentifiedImageError
+
 import numpy as np
 import json
 import os
-import uvicorn
+import io
 
-app = FastAPI()
 
-# Allow CORS
+app = FastAPI(
+    title="AgroAI Plant Disease Detection API",
+    version="2.0"
+)
+
+# =====================================================
+# CORS
+# =====================================================
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Define paths
+# =====================================================
+# PATHS
+# =====================================================
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "model", "plant_disease_model.h5")
-CLASS_INDICES_PATH = os.path.join(BASE_DIR, "model", "class_indices.json")
-REMEDIES_PATH = os.path.join(BASE_DIR, "remedies.json")
 
-# Load model
-model = load_model(MODEL_PATH)
+MODEL_PATH = os.path.join(
+    BASE_DIR,
+    "model",
+    "plant_disease_model.h5"
+)
 
-# Load class indices
-with open(CLASS_INDICES_PATH, "r") as f:
+CLASS_INDICES_PATH = os.path.join(
+    BASE_DIR,
+    "model",
+    "class_indices.json"
+)
+
+REMEDIES_PATH = os.path.join(
+    BASE_DIR,
+    "remedies.json"
+)
+
+# =====================================================
+# LOAD MODEL
+# =====================================================
+
+if not os.path.exists(MODEL_PATH):
+    raise FileNotFoundError(
+        f"Model not found: {MODEL_PATH}"
+    )
+
+model = load_model(
+    MODEL_PATH,
+    compile=False
+)
+
+# =====================================================
+# LOAD CLASS MAPPING
+# =====================================================
+
+with open(
+    CLASS_INDICES_PATH,
+    "r",
+    encoding="utf-8"
+) as f:
     class_indices = json.load(f)
 
-# Reverse mapping: index -> class name
-idx_to_class = {v: k for k, v in class_indices.items()}
+idx_to_class = {
+    int(index): name
+    for name, index in class_indices.items()
+}
 
-# Load remedies
-with open(REMEDIES_PATH, "r") as f:
+if len(idx_to_class) != model.output_shape[-1]:
+    raise ValueError(
+        "Model output count does not match class mapping."
+    )
+
+# =====================================================
+# LOAD REMEDIES
+# =====================================================
+
+with open(
+    REMEDIES_PATH,
+    "r",
+    encoding="utf-8"
+) as f:
     remedies_raw = json.load(f)
 
-# Normalize remedies keys (remove spaces, unify underscores)
 remedies = {}
-for k, v in remedies_raw.items():
-    normalized_key = k.strip().replace(" ", "_")
-    remedies[normalized_key] = v
+
+for key, value in remedies_raw.items():
+    normalized_key = key.strip().replace(" ", "_")
+    remedies[normalized_key] = value
+
+
+# =====================================================
+# HEALTH CHECK
+# =====================================================
+
+@app.get("/")
+def home():
+    return {
+        "message": "AgroAI Plant Disease Detection API is running",
+        "model": "MobileNetV2",
+        "classes": len(class_indices)
+    }
+
+
+# =====================================================
+# PREDICTION
+# =====================================================
 
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
-    # Save uploaded file temporarily
+
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a valid image file."
+        )
+
     contents = await file.read()
-    temp_path = "temp.jpg"
-    with open(temp_path, "wb") as f:
-        f.write(contents)
 
-    # Preprocess image
-    img = image.load_img(temp_path, target_size=(128, 128))
-    img_array = image.img_to_array(img)
-    img_array = np.expand_dims(img_array, axis=0) / 255.0
+    if not contents:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded image is empty."
+        )
 
-    # Predict
-    predictions = model.predict(img_array)
-    predicted_idx = np.argmax(predictions[0])
+    try:
+        img = Image.open(
+            io.BytesIO(contents)
+        ).convert("RGB")
+
+        img = img.resize(
+            (224, 224),
+            Image.Resampling.BILINEAR
+        )
+
+    except (UnidentifiedImageError, OSError):
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to read the uploaded image."
+        )
+
+    # MobileNetV2 preprocessing.
+    img_array = np.asarray(
+        img,
+        dtype=np.float32
+    )
+
+    img_array = np.expand_dims(
+        img_array,
+        axis=0
+    )
+
+    img_array = preprocess_input(
+        img_array
+    )
+
+    # Model prediction.
+    predictions = model.predict(
+        img_array,
+        verbose=0
+    )[0]
+
+    predicted_idx = int(
+        np.argmax(predictions)
+    )
+
+    confidence = float(
+        predictions[predicted_idx] * 100
+    )
+
     predicted_class = idx_to_class[predicted_idx]
 
-    # Normalize predicted class before lookup
-    predicted_class_norm = predicted_class.strip().replace(" ", "_")
+    normalized_class = (
+        predicted_class.strip().replace(" ", "_")
+    )
 
-    # Remedy lookup
-    remedy = remedies.get(predicted_class_norm, "No remedy found for this disease.")
+    remedy = remedies.get(
+        normalized_class,
+        "No remedy found for this disease."
+    )
+
+    # Return top three model predictions.
+    top_indices = np.argsort(predictions)[::-1][:3]
+
+    top_predictions = []
+
+    for index in top_indices:
+        top_predictions.append({
+            "disease": idx_to_class[int(index)],
+            "confidence": round(
+                float(predictions[index]) * 100,
+                2
+            )
+        })
+
+    # This is a provisional review threshold,
+    # not a medically validated confidence threshold.
+    needs_review = confidence < 60.0
+
+    if needs_review:
+        message = (
+            "The model is not sufficiently confident. "
+            "Please upload a clearer leaf image or verify "
+            "the result with an agricultural expert."
+        )
+    else:
+        message = (
+            "Model prediction generated. "
+            "Please verify the result before treatment."
+        )
 
     return {
         "disease": predicted_class,
-        "confidence": float(np.max(predictions[0])) * 100,
-        "remedy": remedy
+        "confidence": round(confidence, 2),
+        "remedy": remedy,
+        "needs_review": needs_review,
+        "message": message,
+        "top_predictions": top_predictions
     }
-
-if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
