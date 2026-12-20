@@ -1,0 +1,34 @@
+.app-container {
+  text-align: center;
+  min-height: 100vh;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  background-color: #f5f9f5;
+  position: relative;
+}
+
+.content {
+  max-width: 600px;
+  padding: 20px;
+  background: white;
+  border-radius: 12px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+
+.prediction {
+  margin-top: 20px;
+  text-align: left;
+}
+
+.uploaded-image {
+  margin-top: 20px;
+}
+
+.uploaded-image img {
+  max-width: 300px;
+  border: 2px solid #ddd;
+  border-radius: 8px;
+  box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+}
+
